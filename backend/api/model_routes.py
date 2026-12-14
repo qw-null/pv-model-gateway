@@ -1,8 +1,8 @@
 # backend/api/model_routes.py
 
 import shutil
-import importlib
-import os
+import logging
+import tempfile
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
@@ -17,6 +17,7 @@ from core.validator import validate_meta_code, validate_model_code
 from config import settings
 
 router = APIRouter(prefix="/api/models", tags=["模型管理"])
+logger = logging.getLogger("model_routes")
 
 # ══════════════════════════════════════════════════════════════════
 # Schema
@@ -255,61 +256,107 @@ def upload_model(req: UploadModelRequest, db: Session = Depends(get_db)):
         name = meta.get("name", "").strip()
         if not name:
             raise ValueError("MODEL_META.name 不能为空")
+        if name != meta["name"] or name in {".", ".."} or any(c in name for c in "/\\\x00"):
+            raise ValueError("MODEL_META.name 必须是无首尾空白的单级目录名称")
+        if name.startswith(".publish-"):
+            raise ValueError("MODEL_META.name 使用了发布临时目录的保留前缀")
+        if (settings.MODELS_DIR / name).resolve().parent != settings.MODELS_DIR.resolve():
+            raise ValueError("模型目录必须位于 models_repo 内")
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"解析 MODEL_META 失败: {e}")
 
-    model_dir = settings.MODELS_DIR / name
-    model_dir.mkdir(parents=True, exist_ok=True)
+    # 文件、数据库和注册表在同一发布临界区中更新，扫描/重载复用此锁。
+    with registry.transaction():
+        previous = registry.get(name)
+        model_dir = Path(previous["dir"]) if previous else settings.MODELS_DIR / name
+        if model_dir.resolve().parent != settings.MODELS_DIR.resolve():
+            raise HTTPException(status_code=400, detail="模型目录必须位于 models_repo 内")
 
-    try:
-        (model_dir / "meta.py").write_text(req.meta_code,  encoding="utf-8")
-        (model_dir / "model.py").write_text(req.model_code, encoding="utf-8")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"写入文件失败: {e}")
+        staging_dir = None
+        old_moved = False
+        new_installed = False
+        keep_backup = False
+        phase = "准备模型文件"
+        try:
+            settings.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+            staging_dir = Path(tempfile.mkdtemp(prefix=".publish-", dir=settings.MODELS_DIR))
+            candidate_dir = staging_dir / "candidate"
+            backup_dir = staging_dir / "previous"
+            if model_dir.exists():
+                # 保留模型目录中的辅助文件，并清除旧字节码以确保更新立即生效。
+                shutil.copytree(model_dir, candidate_dir, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                candidate_dir.mkdir()
+            (candidate_dir / "meta.py").write_text(req.meta_code, encoding="utf-8")
+            (candidate_dir / "model.py").write_text(req.model_code, encoding="utf-8")
 
-    try:
-        registry.reload(name)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"模型注册失败: {e}")
-
-    try:
-        record = db.query(ModelRecord).filter(ModelRecord.name == name).first()
-        if record:
-            record.title       = meta.get("title",       name)
-            record.version     = meta.get("version",     "1.0.0")
+            phase = "写入数据库"
+            record = db.query(ModelRecord).filter(ModelRecord.name == name).first()
+            if record is None:
+                record = ModelRecord(name=name)
+                db.add(record)
+            record.title = meta.get("title", name)
+            record.version = meta.get("version", "1.0.0")
             record.description = meta.get("description", "")
-            record.author      = meta.get("author",      "")
-            record.category    = meta.get("category",    "未分类")
-            record.meta_json   = meta
-            record.is_active   = True
-        else:
-            record = ModelRecord(
-                name        = name,
-                title       = meta.get("title",       name),
-                version     = meta.get("version",     "1.0.0"),
-                description = meta.get("description", ""),
-                author      = meta.get("author",      ""),
-                category    = meta.get("category",    "未分类"),
-                meta_json   = meta,
-            )
-            db.add(record)
-        db.commit()
-        db.refresh(record)
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=f"数据库写入失败: {e}")
+            record.author = meta.get("author", "")
+            record.category = meta.get("category", "未分类")
+            record.meta_json = meta
+            record.is_active = True
+            db.flush()
 
-    return {
-        "success": True,
-        "message": f"模型 '{name}' 已发布",
-        "data": {
-            "id":       record.id,
-            "name":     name,
-            "title":    meta.get("title",    name),
-            "category": meta.get("category", "未分类"),
-            "api_path": f"/api/run/{name}",
-        }
-    }
+            # 提交后直接返回已构造的响应，避免 refresh 失败导致误报发布失败。
+            response = {
+                "success": True,
+                "message": f"模型 '{name}' 已发布",
+                "data": {
+                    "id": record.id,
+                    "name": name,
+                    "title": record.title,
+                    "category": record.category,
+                    "api_path": f"/api/run/{name}",
+                },
+            }
+
+            phase = "替换模型文件"
+            if model_dir.exists():
+                model_dir.rename(backup_dir)
+                old_moved = True
+            candidate_dir.rename(model_dir)
+            new_installed = True
+
+            phase = "注册模型"
+            entry = registry.reload(name)
+            if entry["meta"] != meta:
+                raise ValueError("模型元数据在发布过程中发生变化")
+
+            phase = "提交数据库"
+            db.commit()
+        except BaseException as e:
+            try:
+                db.rollback()
+            finally:
+                try:
+                    if new_installed:
+                        model_dir.rename(staging_dir / "failed")
+                    if old_moved:
+                        backup_dir.rename(model_dir)
+                except Exception:
+                    keep_backup = True
+                    logger.exception("恢复模型 %s 文件失败，备份保留在 %s", name, staging_dir)
+            if isinstance(e, Exception):
+                detail = f"发布模型失败（{phase}）: {e}"
+                if keep_backup:
+                    detail += f"；文件恢复失败，恢复资料保留在 {staging_dir}"
+                raise HTTPException(status_code=500, detail=detail) from e
+            raise
+        finally:
+            if staging_dir is not None and not keep_backup:
+                try:
+                    shutil.rmtree(staging_dir)
+                except OSError:
+                    logger.exception("清理模型发布临时目录失败: %s", staging_dir)
+
+        return response
 
 # ══════════════════════════════════════════════════════════════════
 # ✅ 动态路径接口（必须在所有固定路径之后）
@@ -371,22 +418,23 @@ def update_model_relations(
 
 @router.delete("/{name}", summary="删除模型")
 def delete_model(name: str, db: Session = Depends(get_db)):
-    record = db.query(ModelRecord).filter(ModelRecord.name == name).first()
-    if not record:
-        raise HTTPException(status_code=404, detail=f"模型 '{name}' 不存在")
+    with registry.transaction():
+        record = db.query(ModelRecord).filter(ModelRecord.name == name).first()
+        if not record:
+            raise HTTPException(status_code=404, detail=f"模型 '{name}' 不存在")
 
-    record.is_active = False
-    try:
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=f"数据库操作失败: {e}")
+        record.is_active = False
+        try:
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            raise HTTPException(status_code=500, detail=f"数据库操作失败: {e}")
 
-    model_dir = settings.MODELS_DIR / name
-    if model_dir.exists():
-        shutil.rmtree(model_dir)
+        model_dir = settings.MODELS_DIR / name
+        if model_dir.exists():
+            shutil.rmtree(model_dir)
 
-    registry.reload()
+        registry.reload()
     return {"success": True, "message": f"模型 '{name}' 已删除"}
 
 

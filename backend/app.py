@@ -1,6 +1,7 @@
 # backend/app.py
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from core.pan_parser import parse_pan                     # ← 新增
 from api.model_routes import router as model_router
 from api.execute_routes import router as execute_router
 from api.auth_routes import router as auth_router
+from api.chain_routes import router as chain_router
 from api.panel_routes import router as panel_router
 from db.inverter import Inverter
 from core.ond_parser import parse_ond
@@ -289,6 +291,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(model_router)
     app.include_router(execute_router)
+    app.include_router(chain_router)
     app.include_router(panel_router)              # ← 确认已注册
     app.include_router(inverter_router)            # ← 确认已注册
 
@@ -312,7 +315,7 @@ if __name__ == "__main__":
     uvicorn.run(
         "app:app",
         host="0.0.0.0",
-        port=8080,
+        port=int(os.getenv("PV_GATEWAY_PORT", "8080")),
         reload=True,
         lifespan="on",
     )

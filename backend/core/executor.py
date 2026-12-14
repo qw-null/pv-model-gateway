@@ -27,7 +27,8 @@ def _execute_model(model_path: str, inputs: dict) -> dict:
     model_file = Path(model_path)
     spec = importlib.util.spec_from_file_location("_model_exec", model_file)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # A same-size hot update can retain an identical bytecode cache timestamp.
+    exec(compile(model_file.read_bytes(), str(model_file), "exec"), module.__dict__)
 
     if not hasattr(module, "run"):
         raise AttributeError(f"模型文件 {model_path} 中未找到 run() 函数")

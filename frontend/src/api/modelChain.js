@@ -12,3 +12,11 @@ export function getModelsByCategory(category) {
 export function getModelDetail(modelName) {
   return service({ url: `/api/models/${modelName}`, method: 'GET' })
 }
+
+export function planChain(config) {
+  return service.post('/api/chains/plan', config)
+}
+
+export function runChain(config, planId) {
+  return service.post('/api/chains/run', { config, plan_id: planId }, { timeout: 85000 })
+}

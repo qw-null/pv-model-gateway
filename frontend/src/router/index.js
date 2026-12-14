@@ -5,7 +5,6 @@ import ModelList from '../views/ModelList.vue'
 import ModelEditor from '../views/ModelEditor.vue'
 import ModelDebug from '../views/ModelDebug.vue'
 import ModelStats from '../views/ModelStats.vue'
-import ModelChain from '../views/ModelChain.vue'
 
 const routes = [
 
@@ -62,7 +61,7 @@ const routes = [
       {
         path: 'model-chain',
         name: 'ModelChain',
-        component: ModelChain,
+        component: () => import('@/views/ModelChain.vue'),
         meta: { title: '模型链', requiresAuth: true },
       },
       {

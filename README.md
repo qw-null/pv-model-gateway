@@ -8,7 +8,7 @@
 
 | 依赖 | 版本要求 |
 |------|---------|
-| Python | 3.10+ |
+| Python | 3.10–3.12 |
 | Node.js | 18+ |
 | MySQL | 8.0+ |
 | Docker（可选） | 20.10+ |
@@ -85,17 +85,11 @@ CREATE DATABASE pv_gateway CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 # 进入后端目录
 cd backend
 
-# 创建并激活虚拟环境
-python -m venv venv
-
-# Windows
-venv\Scripts\activate
-
-# macOS / Linux
-source venv/bin/activate
+# 激活项目的 Conda 环境
+conda activate pv_model
 
 # 安装依赖
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 
 # 启动服务
 python app.py
@@ -103,6 +97,10 @@ python app.py
 # 或使用 uvicorn 直接启动
 uvicorn app:app --host 0.0.0.0 --port 8080 --reload
 ```
+
+如果 `from jose import JWTError, jwt` 指向 `base` 下的 `site-packages/jose.py` 并报 Python 2 语法错误，请激活 `pv_model`。项目的 `jose` 导入由 `python-jose` 发行包提供。
+
+如果 8080 已被占用，可让后端使用 `PV_GATEWAY_PORT=8081 python app.py`，并在前端目录用 `PV_GATEWAY_PORT=8081 npm run dev` 启动开发代理。两个命令使用同一个端口值。
 
 后端启动后，终端会输出类似如下日志：
 
@@ -189,6 +187,21 @@ curl -X POST http://localhost:8080/api/run/solar_position \
 1. 在前端点击「新增模型」，填写 `meta.py` 和 `model.py`
 2. 点击「校验代码」通过后，点击「发布模型」
 3. API 自动注册，立即可用：`POST /api/run/{model_name}`
+
+---
+
+## 光伏模型链自动构建
+
+登录后打开「模型链」，填写位置、带 UTC 偏移的计算时间、气象数据和阵列配置，并从设备库选择单面组件和逆变器。点击「自动生成模型链」后，页面会显示模型链参考图并自动试算。图中的箭头标明流向，数值标明辐照度、直流和交流功率及各环节损失。
+
+- 仅提供 GHI 时使用 Erbs 分离，同时提供实测 DNI 和 DHI 时直接使用实测值。
+- 有风速时优先选择 Faiman 温度模型，缺少风速时使用线性 NOCT。倾斜面辐照和温度模型可以手动锁定。
+- 直流电缆损失可选。交流侧默认输出逆变器出口功率，配置交流电缆后输出电缆后净功率。三相电缆计算使用线电压和总三相有功功率。
+- 逆变器优先使用 OND 功率曲线，按中压、低压、高压的顺序选用有效档位。组件计算沿用单二极管近似。
+
+`POST /api/chains/plan` 接收电站和气象配置，返回 `plan_id`、节点及绑定。`POST /api/chains/run` 接收 `config` 和 `plan_id`，返回功率和逐节点试算结果。运行前会检查配置、设备参数和模型代码，发生变化时需要重新生成方案。
+
+首版覆盖固定倾角、单面组件、单阵列、单台逆变器和单时间点。时序发电量、变压器损失与并网点功率属于后续范围。
 
 ---
 

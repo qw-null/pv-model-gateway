@@ -23,7 +23,7 @@ MODEL_META = {
             "type": "float",
             "required": True,
             "min": 0.0,
-            "description": "外层空间水平面辐照度 E0 (W/m²)"
+            "description": "大气层外法向辐照度 E0 (W/m²)"
         },
         {
             "name": "solar_zenith",
